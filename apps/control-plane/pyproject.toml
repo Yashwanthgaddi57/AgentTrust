@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agenttrust-control-plane"
+version = "0.1.0"
+description = "AgentTrust control plane API"
+requires-python = ">=3.12"
+dependencies = [
+  "agenttrust-core",
+  "fastapi>=0.111",
+  "uvicorn[standard]>=0.30",
+  "python-multipart>=0.0.9",
+  "email-validator>=2.1",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["agenttrust_control_plane*"]

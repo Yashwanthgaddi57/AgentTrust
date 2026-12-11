@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agenttrust-worker"
+version = "0.1.0"
+description = "AgentTrust background worker: reservation cleanup, expiry alerts and audit verification"
+requires-python = ">=3.12"
+dependencies = ["agenttrust-core"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["agenttrust_worker*"]

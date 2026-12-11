@@ -1,0 +1,173 @@
+# AgentTrust local / self-hosted stack.
+#
+#   cp .env.example .env
+#   docker compose up --build
+#   docker compose --profile demo run --rm seed
+#
+# The defaults below are for local development only. Before exposing this to a
+# network, replace every secret, set APP_ENV=production, disable DEMO_MODE and
+# terminate TLS in front of the web and API services.
+name: agenttrust
+
+x-python-env: &python-env
+  APP_ENV: ${APP_ENV:-development}
+  APP_SECRET_KEY: ${APP_SECRET_KEY:-compose-only-secret-change-before-deploying-0001}
+  DATABASE_URL: postgresql+psycopg://agenttrust:${POSTGRES_PASSWORD:-agenttrust}@postgres:5432/agenttrust
+  REDIS_URL: redis://redis:6379/0
+  AUTH_ISSUER: ${AUTH_ISSUER:-agenttrust-control-plane}
+  AUTH_AUDIENCE: ${AUTH_AUDIENCE:-agenttrust-gateway}
+  AGENT_KEYS_FILE: /app/data/agent_keys.json
+  DEMO_MODE: ${DEMO_MODE:-true}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  GATEWAY_URL: http://gateway:8080
+  FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: agenttrust
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agenttrust}
+      POSTGRES_DB: agenttrust
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agenttrust -d agenttrust"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  migrate:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/control-plane.Dockerfile
+    command: ["sh", "-c", "cd database && alembic upgrade head"]
+    environment: *python-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  keys:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/control-plane.Dockerfile
+    command:
+      - python
+      - -c
+      - "from agenttrust.core.crypto import get_key_manager; get_key_manager(); print('agent signing key ready')"
+    environment: *python-env
+    volumes:
+      - agent_keys:/app/data
+    restart: "no"
+
+  seed:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/control-plane.Dockerfile
+    command: ["python", "database/seeds/seed.py"]
+    environment: *python-env
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    profiles: ["demo"]
+    restart: "no"
+
+  control-plane:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/control-plane.Dockerfile
+    environment:
+      <<: *python-env
+      CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY:-}
+    ports:
+      - "8000:8000"
+    volumes:
+      - agent_keys:/app/data
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      keys:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  gateway:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/gateway.Dockerfile
+    environment: *python-env
+    ports:
+      - "8080:8080"
+    volumes:
+      - agent_keys:/app/data
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      keys:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/worker.Dockerfile
+    environment:
+      <<: *python-env
+      WORKER_INTERVAL_SECONDS: ${WORKER_INTERVAL_SECONDS:-60}
+    volumes:
+      - agent_keys:/app/data:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  web:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/web.Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+        NEXT_PUBLIC_GATEWAY_URL: ${NEXT_PUBLIC_GATEWAY_URL:-http://localhost:8080}
+    environment:
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+      NEXT_PUBLIC_GATEWAY_URL: ${NEXT_PUBLIC_GATEWAY_URL:-http://localhost:8080}
+    ports:
+      - "3000:3000"
+    depends_on:
+      control-plane:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  redisdata:
+  agent_keys:

@@ -1,0 +1,250 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    name: Python unit, integration and live enforcement
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: agenttrust
+          POSTGRES_PASSWORD: agenttrust
+          POSTGRES_DB: agenttrust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U agenttrust -d agenttrust"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+
+    env:
+      APP_ENV: development
+      APP_SECRET_KEY: ci-only-secret-key-do-not-use-in-production-0001
+      DATABASE_URL: postgresql+psycopg://agenttrust:agenttrust@localhost:5432/agenttrust
+      REDIS_URL: redis://localhost:6379/0
+      DEMO_MODE: "true"
+      AGENT_KEYS_FILE: ${{ github.workspace }}/data/agent_keys.json
+      CONTROL_PLANE_URL: http://127.0.0.1:8000
+      GATEWAY_URL: http://127.0.0.1:8080
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install packages
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e packages/core -e apps/control-plane -e apps/gateway -e apps/worker -e packages/cli
+          pip install pytest pytest-asyncio ruff alembic
+
+      - name: Lint for correctness errors
+        run: ruff check --select E9,F63,F7,F82 packages apps/control-plane apps/gateway apps/worker integrations scripts tests
+
+      - name: Run unit and integration tests
+        run: pytest
+
+      - name: Apply migrations
+        working-directory: database
+        run: alembic upgrade head
+
+      - name: Seed demo data
+        run: python database/seeds/seed.py
+
+      - name: Start control plane and gateway
+        run: |
+          mkdir -p logs data
+          (cd apps/control-plane && uvicorn agenttrust_control_plane.main:app --host 127.0.0.1 --port 8000 > ../../logs/control-plane.log 2>&1) &
+          (cd apps/gateway && uvicorn agenttrust_gateway.main:app --host 127.0.0.1 --port 8080 > ../../logs/gateway.log 2>&1) &
+          for i in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:8000/health >/dev/null && curl -fsS http://127.0.0.1:8080/health >/dev/null; then
+              echo "services ready"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "services did not become ready"
+          exit 1
+
+      - name: Prove enforcement end to end
+        run: python scripts/e2e_proof.py
+
+      - name: Upload service logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: service-logs
+          path: logs/
+          if-no-files-found: ignore
+
+  browser:
+    name: Browser smoke against live services
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: agenttrust
+          POSTGRES_PASSWORD: agenttrust
+          POSTGRES_DB: agenttrust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U agenttrust -d agenttrust"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+
+    env:
+      APP_ENV: development
+      APP_SECRET_KEY: ci-only-secret-key-do-not-use-in-production-0001
+      DATABASE_URL: postgresql+psycopg://agenttrust:agenttrust@localhost:5432/agenttrust
+      REDIS_URL: redis://localhost:6379/0
+      DEMO_MODE: "true"
+      AGENT_KEYS_FILE: ${{ github.workspace }}/data/agent_keys.json
+      FRONTEND_URL: http://localhost:3000
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Install backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e packages/core -e apps/control-plane -e apps/gateway alembic
+
+      - name: Migrate and seed
+        run: |
+          (cd database && alembic upgrade head)
+          python database/seeds/seed.py
+
+      - name: Start APIs
+        run: |
+          mkdir -p logs data
+          (cd apps/control-plane && uvicorn agenttrust_control_plane.main:app --host 127.0.0.1 --port 8000 > ../../logs/control-plane.log 2>&1) &
+          (cd apps/gateway && uvicorn agenttrust_gateway.main:app --host 127.0.0.1 --port 8080 > ../../logs/gateway.log 2>&1) &
+          for i in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:8000/health >/dev/null && curl -fsS http://127.0.0.1:8080/health >/dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          exit 1
+
+      - name: Install web dependencies
+        working-directory: apps/web
+        run: npm ci --no-audit --no-fund
+
+      - name: Build web
+        working-directory: apps/web
+        run: npm run build
+
+      - name: Install Playwright browser
+        working-directory: apps/web
+        run: npx playwright install --with-deps chromium
+
+      - name: Run browser smoke tests
+        working-directory: apps/web
+        run: npm run test:e2e
+
+      - name: Upload Playwright report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: apps/web/playwright-report/
+          if-no-files-found: ignore
+
+  web:
+    name: Web typecheck and production build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Install dependencies
+        working-directory: apps/web
+        run: npm ci --no-audit --no-fund
+
+      - name: Typecheck
+        working-directory: apps/web
+        run: npm run typecheck
+
+      - name: Build
+        working-directory: apps/web
+        run: npm run build
+
+  containers:
+    name: Container build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate compose configuration
+        run: docker compose config -q
+
+      - name: Build gateway image
+        run: docker build -f infrastructure/docker/gateway.Dockerfile -t agenttrust-gateway:ci .
+
+      - name: Build control plane image
+        run: docker build -f infrastructure/docker/control-plane.Dockerfile -t agenttrust-control-plane:ci .
+
+      - name: Build worker image
+        run: docker build -f infrastructure/docker/worker.Dockerfile -t agenttrust-worker:ci .
+
+      - name: Build web image
+        run: docker build -f infrastructure/docker/web.Dockerfile -t agenttrust-web:ci .

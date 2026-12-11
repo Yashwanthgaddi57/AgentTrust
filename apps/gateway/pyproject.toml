@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agenttrust-gateway"
+version = "0.1.0"
+description = "AgentTrust runtime enforcement gateway"
+requires-python = ">=3.12"
+dependencies = [
+  "agenttrust-core",
+  "fastapi>=0.111",
+  "uvicorn[standard]>=0.30",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["agenttrust_gateway*"]

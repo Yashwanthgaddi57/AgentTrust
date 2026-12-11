@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agenttrust-core"
+version = "0.1.0"
+description = "AgentTrust shared core: models, identity, deterministic policy engine and gateway protocol"
+requires-python = ">=3.12"
+dependencies = [
+  "pydantic>=2.7,<3",
+  "sqlalchemy>=2.0,<3",
+  "psycopg[binary]>=3.1",
+  "pyjwt>=2.8,<3",
+  "cryptography>=42.0",
+  "bcrypt>=4.1",
+  "redis>=5.0",
+  "httpx>=0.27",
+  "jsonschema>=4.20",
+  "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "pytest-asyncio>=0.23", "ruff>=0.5"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["agenttrust*"]
